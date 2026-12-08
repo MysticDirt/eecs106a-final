@@ -57,6 +57,8 @@ def measure(a):
     cam = Camera(OVERHEAD, "overhead", "HD1200", stereo=True)
     p = cv2.aruco.DetectorParameters()
     p.minMarkerPerimeterRate = 0.015
+    p.perspectiveRemovePixelPerCell = 8          # the tag is ~35 px: read each cell finer
+    p.perspectiveRemoveIgnoredMarginPerCell = 0.2
     p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), p)
     tags, yaws, clouds, img_last, tries, seen = [], [], [], None, 0, []

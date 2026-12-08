@@ -10,19 +10,30 @@ right gripper empty, the drone clamped. It runs in order:
 
   1. Cameras: finds the battery WITHOUT a tag (find_battery.py: stereo point
      cloud, table plane, search box) and the drone (tag 2) before anything moves.
-  2. Plans EVERY move up front (pick, place, press path, move to the table hover)
-     and checks each one is within reach, clear of the robot's body, has no joint
-     jumps and keeps off the table. If any check fails, nothing moves.
+     Tag 2's height is measured here, once, and kept for the whole task.
+  2. Plans EVERY move up front (pick, left grip, place, press path, left release,
+     move to the table hover) and checks each one is within reach, clear of the
+     robot's body, has no joint jumps and keeps off the table. If any check
+     fails, nothing moves.
   3. 5 s countdown (Ctrl+C to cancel), then without stopping:
      pick_battery.py   open, above the battery, descend, grip, lift 10 cm
+     left_hold.py      LEFT hand (right holds the battery up): open, above the
+                       drone, down, in from the side, close on the drone's tip.
+                       Waits until it has closed on something; empty: stop.
+     re-check          tag 2 again, ORIENTATION ONLY (the arm is in the point
+                       cloud now): the height and position from step 1 are kept,
+                       the drone's axis is updated and the place, press and
+                       hover moves are planned again from here.
      place_battery.py  rise, carry, lower, slide into the bay, lower 1 cm while
                        pitching --rotation deg (+5), release, lift 5 cm
      -- waits, holding, for you to type ok (anything else: stop and hold) --
      press_battery.py --here   close the gripper, press to the force limit,
-                       unload, lift, move both arms to the table hover
+                       unload, lift
+     left_hold.py      LEFT hand: open, back out the way it came, to its start
+     press_battery.py  both arms to the table hover
   4. Exits with the motors holding.
 
-The steps run the code of those three scripts (imported, so a fix there applies
+The steps run the code of those scripts (imported, so a fix there applies
 here). Their run-time checks stay: tracking error, empty gripper after the grasp,
 the press's force and sideways limits. Any of them, or Ctrl+C, stops the robot
 where it is and exits holding.
@@ -34,46 +45,198 @@ import math
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 import find_battery as fb
+import left_hold as lh
 import pick_battery as pb
 import place_battery as pl
 import press_battery as pr
+from camera_robot import R as R_CAM, T as T_CAM
+from find_aruco import Camera
 from pick_right import Runner, Stopped, TRACK_TOL_DEG
 
 HERE = Path(__file__).resolve().parent
 RATE = pb.RATE
 OPEN, CLOSED, CLOSE_S = pb.OPEN, pb.CLOSED, pb.CLOSE_S
-FAIL = (Stopped, pr.Stopped, pb.PlanError)
+FAIL = (Stopped, pr.Stopped, pb.PlanError, lh.PlanError, lh.Stopped)
+HAND_JOINT = 6             # capsules riding the last wrist joint: the hand and fingers
+RECHECK_MAX_DEG = 10.0     # drone axis turned more than this after the left grip: stop
 
 
 # ---------------------------------------------------------------- planning
-def plan_all(a, pick_pl, place_pl, kin, b, m, hover, left7, right7):
-    """Every move, from the arms' current joints. Raises on any failed check."""
-    def step(what, fn, *args):
-        try:
-            return fn(*args)
-        except FAIL as e:
-            raise pb.PlanError(f"{what}: {e}") from None
+@contextmanager
+def hands_may_touch(kin):
+    """Within: no clearance kept between the LEFT HAND and the RIGHT HAND (the
+    capsules riding each arm's last joint: hand body and fingers). Every other
+    pair (arm against arm, arm against body) keeps its floor. The capsules are
+    padded, and with the left hand gripping the drone 3 cm past the bay the
+    right hand's slide, release, lift and press run inside them."""
+    hl = kin._arms["left"].cap_joint == HAND_JOINT
+    hr = kin._arms["right"].cap_joint == HAND_JOINT
+    n_left = len(hl)
+    arm = ~np.asarray(kin.body_pairs, bool)
+    i, j = kin._pair_i, kin._pair_j
+    mask = np.zeros(len(i), bool)
+    mask[arm] = hl[i[arm]] & hr[j[arm] - n_left]
+    saved = kin.floors.copy()
+    kin.floors = saved.copy()
+    kin.floors[mask] = -1.0
+    try:
+        yield
+    finally:
+        kin.floors = saved
 
-    pick = step("pick", pick_pl.plan, left7, right7, b, a.speed, a.descend,
-                a.grip_shift, m["s"])
-    place = step("place", place_pl.plan, left7, pick["up"][-1], m, a.place_speed,
-                 a.slide_speed, a.lower_speed, a.release_drop, a.rotation,
-                 pl.YAW_OFFSET_DEG, pick["grip_offset"], pick["bottom_below_tip"])
+
+def _step(what, fn, *args):
+    try:
+        return fn(*args)
+    except FAIL as e:
+        raise pb.PlanError(f"{what}: {e}") from None
+
+
+def left_args(a):
+    """left_hold.py's options, at --left-speed / --left-in-speed (2x its own)."""
+    from types import SimpleNamespace
+    return SimpleNamespace(from_bay=a.from_bay, below_tag=a.below_tag, tilt=None,
+                           sight_margin=0.015, backoff=0.08, via=0.08,
+                           speed=a.left_speed, in_speed=a.left_in_speed)
+
+
+def release_check(kin, left, left_start, right7):
+    """The left hand's way out (open, back along its way in, to its start) is
+    clear of the robot's body and the right arm, wherever the press left it."""
+    il, ir = kin.indices("left"), kin.indices("right")
+    kin.set_gripper(OPEN, CLOSED)
+
+    def full(l7):
+        q = np.zeros(14)
+        q[il], q[ir] = l7, right7
+        return q
+
+    floor = np.minimum(kin.clearances(full(left["q"])), 0) - 2e-3
+    seg = np.vstack([left["up"], left["back"]])
+    for k, ql in enumerate(seg):
+        if k % 3 and k != len(seg) - 1:
+            continue
+        if np.any(kin.clearances(full(ql)) < floor):
+            raise pb.PlanError("the left hand's way out comes too close to the right arm or the body")
+    if np.degrees(np.abs(seg[-1] - left_start)).max() > 0.5:
+        raise pb.PlanError("the left hand's way out does not end at its start")
+
+
+def approach_check(kin, left7, right_from, place):
+    """Before the slide (rise, carry, lower) the right arm keeps the usual
+    clearance from the left, hands included."""
+    il, ir = kin.indices("left"), kin.indices("right")
+    kin.set_gripper(CLOSED, CLOSED)
+    q = np.zeros(14)
+    q[il], q[ir] = left7, right_from
+    floor = np.minimum(kin.clearances(q), 0) - 2e-3
+    for key, what in (("rise", "rise"), ("transit", "carry"), ("down", "lower")):
+        seg = place[key]
+        for k, qr in enumerate(seg):
+            if k % 3 and k != len(seg) - 1:
+                continue
+            q[ir] = qr
+            if np.any(kin.clearances(q) < floor):
+                raise pb.PlanError(f"place: the {what} comes too close to the left arm or the body")
+
+
+def plan_rest(a, place_pl, kin, m, hover, pick, left, left_start, right_from):
+    """Place, press, left release, table hover: the right arm from right_from,
+    the left hand gripping the drone (left['q']). From the slide on the two
+    hands are not kept apart (hands_may_touch)."""
+    lq = left["q"]
+    # The hands may come together from the slide on (slide, release, lift,
+    # press, the left hand's way out); the rest is checked as usual.
+    with hands_may_touch(place_pl.kin):
+        place = _step("place", place_pl.plan, lq, right_from, m, a.place_speed,
+                      a.slide_speed, a.lower_speed, a.release_drop, a.rotation,
+                      pl.YAW_OFFSET_DEG, pick["grip_offset"], pick["bottom_below_tip"])
+    approach_check(kin, lq, right_from, place)
     press_start = place["lift"][-1]
-    path = step("press", pr.DownPath, kin, left7, press_start,
-                pr.MAX_APPROACH + a.max_press + pr.RUN_PAST,
-                pr.MIN_APPROACH + a.max_press + pr.RUN_PAST)
-    traj = step("move to the table hover", pr.hover_path, kin, left7, path.at(0.0), hover)
-    return dict(pick=pick, place=place, path=path, hover=traj)
+    with hands_may_touch(kin):
+        path = _step("press", pr.DownPath, kin, lq, press_start,
+                     pr.MAX_APPROACH + a.max_press + pr.RUN_PAST,
+                     pr.MIN_APPROACH + a.max_press + pr.RUN_PAST)
+        _step("left release", release_check, kin, left, left_start, path.at(0.0))
+    traj = _step("move to the table hover", pr.hover_path, kin, left_start, path.at(0.0), hover)
+    return dict(place=place, path=path, hover=traj)
 
 
-def report(b, m, p):
+def plan_all(a, pick_pl, place_pl, left_pl, kin, b, m, ml, site, hover, left7, right7):
+    """Every move, from the arms' current joints. Raises on any failed check."""
+    pick = _step("pick", pick_pl.plan, left7, right7, b, a.speed, a.descend,
+                 a.grip_shift, m["s"])
+    # The left hand grips while the right holds the battery up (pick["up"][-1]).
+    left, n_reach, n_tried = _step("left grip", left_pl.plan, ml, site, left7,
+                                   pick["up"][-1], left_args(a))
+    rest = plan_rest(a, place_pl, kin, m, hover, pick, left, left7, pick["up"][-1])
+    return dict(pick=pick, left=left, left_n=(n_reach, n_tried), **rest)
+
+
+def recheck_yaw(m, a, frames=15, need=5):
+    """Tag 2 again, for the drone's ORIENTATION only: its corners are put on
+    the plane at the height measured at the start (no point cloud: the left arm
+    is in it now). Returns a copy of m with yaw, s, start and end updated; the
+    tag's position and height are kept. Also the shift seen (m) and an image."""
+    p = cv2.aruco.DetectorParameters()
+    p.minMarkerPerimeterRate = 0.015
+    p.perspectiveRemovePixelPerCell = 8          # the tag is ~35 px: read each cell finer
+    p.perspectiveRemoveIgnoredMarginPerCell = 0.2
+    p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), p)
+    cam = Camera(pb.OVERHEAD, "overhead", "HD1200", stereo=True)
+    seen, img, tries = [], None, 0
+    try:
+        while len(seen) < frames and tries < frames * 4:
+            tries += 1
+            im = cam.read()
+            if im is None:
+                continue
+            img = im
+            gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+            for sc in (1, 2):
+                g = gray if sc == 1 else cv2.resize(gray, None, fx=sc, fy=sc,
+                                                    interpolation=cv2.INTER_CUBIC)
+                cs, ids, _ = det.detectMarkers(g)
+                found = [(c.reshape(4, 2) + 0.5) / sc - 0.5
+                         for c, i in zip(cs, [] if ids is None else ids.ravel()) if int(i) == 2]
+                if found:
+                    seen.append(found[0])
+                    break
+        K = cam.K
+    finally:
+        cam.zed.close()
+    if len(seen) < need:
+        raise pb.PlanError(f"orientation re-check: tag 2 seen in only {len(seen)} of {tries} frames")
+    z = float(m["tag"][2])                      # the height from the start, kept
+    yaws, cen = [], []
+    for c in seen:
+        P = []
+        for u, v in c:
+            d = R_CAM @ np.linalg.solve(K, [u, v, 1.0])
+            P.append(T_CAM + d * (z - T_CAM[2]) / d[2])
+        cen.append(np.mean(P, 0))
+        for j in range(4):
+            e = P[(j + 1) % 4] - P[j]
+            yaws.append((math.atan2(e[1], e[0]) + math.pi / 4) % (math.pi / 2) - math.pi / 4)
+    yaw = float(np.median(yaws))
+    shift = np.median(cen, 0)[:2] - m["tag"][:2]
+    s = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+    tag = np.asarray(m["tag"], float)
+    m2 = dict(m, yaw=yaw, s=s,
+              end=tag - s * (a.edge_offset + pl.LENGTH / 2),
+              start=tag - s * (a.short_edge - a.overhang + pl.LENGTH / 2))
+    return m2, shift, len(seen), img
+
+
+def report(b, m, p, ml=None, site=None, a=None):
     print("\n=== Pick ===")
     fb.report_notag(b, p["pick"])
     g = p["pick"]["grasp"][:2] - b["centre"]
@@ -81,17 +244,22 @@ def report(b, m, p):
         print(f"  grip {np.linalg.norm(g) * 100:.1f} cm off centre toward the end that goes into the bay "
               f"first: grasp at forward {p['pick']['grasp'][0]:.3f} left {p['pick']['grasp'][1]:+.3f} "
               f"(battery still ends in the same place; the hand moves {np.linalg.norm(g) * 100:.1f} cm further along the slide)")
+    if ml is not None:
+        print("=== Left hand grips the drone (left_hold.py) ===")
+        lh.report(ml, site, p["left"], *p["left_n"], left_args(a))
     print("=== Place ===")
     pl.report(m, p["place"])
     print("=== Press ===")
     print(f"  straight down from 5 cm above the bay, hand {p['path'].tilt:.0f} deg from vertical, "
           f"path {p['path'].s[-1] * 100:.1f} cm deep: contact must come within "
           f"{(p['path'].s[-1] - pr.RUN_PAST) * 100:.1f} cm")
-    print(f"  then {len(p['hover']) / RATE:.0f} s to the table hover\n", flush=True)
+    print(f"  then the left hand opens and backs out ({len(p['left']['up']) / RATE:.1f} + "
+          f"{len(p['left']['back']) / RATE:.0f} s), then {len(p['hover']) / RATE:.0f} s to the "
+          f"table hover\n", flush=True)
 
 
 # ---------------------------------------------------------------- robot
-async def run(a, pick_pl, place_pl, kin, b, m, hover):
+async def run(a, pick_pl, place_pl, left_pl, kin, b, m, ml, site, hover):
     if subprocess.run(["pgrep", "-f", "axol-rt serve"], capture_output=True).returncode == 0:
         sys.exit("Another program is driving the arms. Stop it first (its motors stay holding).")
     from almond_axol.constants import ARM_JOINTS
@@ -110,6 +278,23 @@ async def run(a, pick_pl, place_pl, kin, b, m, hover):
         while not task.done():
             await runner.send(runner.q, runner.grip)
         return task.result()
+
+    def left_tracking(cmd7):
+        err = np.degrees(np.abs(np.asarray(robot.left.positions[:7], float) - cmd7))
+        if not np.isfinite(err).all() or err.max() > TRACK_TOL_DEG:
+            raise Stopped(f"left arm tracking error {err.max():.1f} deg")
+
+    async def lsend(q7, grip):
+        """One tick: the left arm to q7/grip, the right arm holding."""
+        left_tracking(runner.left8[:7].astype(float))
+        runner.left8 = np.append(q7, grip).astype(np.float32)
+        await runner.send(runner.q, runner.grip)
+
+    async def lgripper(target):
+        q7, g0 = runner.left8[:7].astype(float), float(runner.left8[7])
+        n = int(CLOSE_S * RATE)
+        for i in range(1, n + 1):
+            await lsend(q7, g0 + (target - g0) * i / n)
 
     try:
         await robot.enable()
@@ -136,11 +321,12 @@ async def run(a, pick_pl, place_pl, kin, b, m, hover):
 
         print("Planning every move from here (holding)...", flush=True)
         try:
-            p = await hold_while(plan_all, a, pick_pl, place_pl, kin, b, m, hover,
-                                 l7, right8[:7].astype(float))
+            p = await hold_while(plan_all, a, pick_pl, place_pl, left_pl, kin, b, m, ml, site,
+                                 hover, l7, right8[:7].astype(float))
         except pb.PlanError as e:
             raise Stopped(f"no safe plan, nothing moved. {e}")
-        report(b, m, p)
+        report(b, m, p, ml, site, a)
+        await hold_while(lh.plan_picture, left_pl, ml, p["left"], HERE / "aruco_out" / "left_hold_plan.jpg")
         for s in range(5, 0, -1):
             print(f"Starting in {s} s (Ctrl+C to cancel)...", flush=True)
             await runner.hold(1.0)
@@ -175,6 +361,46 @@ async def run(a, pick_pl, place_pl, kin, b, m, hover):
         for q in pick["up"]:
             await runner.send(q, CLOSED)
         await runner.hold(0.5)
+
+        # ------------------------------------------------ 1b. left hand grips the drone (left_hold.py)
+        left = p["left"]
+        print("== LEFT HAND: grip the drone ==\n-> Open left gripper", flush=True)
+        await lgripper(OPEN)
+        print("-> Move above the drone", flush=True)
+        for q in left["transit"]:
+            await lsend(q, OPEN)
+        await runner.hold(0.5)
+        print("-> Down to the pre-grip pose and in", flush=True)
+        for q in left["down"]:
+            await lsend(q, OPEN)
+        await runner.hold(0.5)
+        print("-> Close left gripper", flush=True)
+        await lgripper(CLOSED)
+        await runner.hold(0.7)
+        g = float(robot.left.positions[7])
+        print(f"   left gripper stopped at {g:.2f} (0 closed, 1 open)", flush=True)
+        if g < lh.EMPTY_GRIP:
+            raise Stopped("nothing in the left gripper. Holding here, both grippers as they are")
+
+        # ------------------------------------------------ 1c. orientation re-check (tag 2)
+        print("-> Re-check the drone's orientation (tag 2; height and position kept)", flush=True)
+        m2, shift, n_seen, img = await hold_while(recheck_yaw, m, a)
+        if img is not None:
+            cv2.imwrite(str(HERE / "aruco_out" / "left_grip.jpg"), img)
+        dyaw = math.degrees(m2["yaw"] - m["yaw"])
+        print(f"   tag 2 in {n_seen} frames: axis {math.degrees(m2['yaw']):+.2f} deg "
+              f"({dyaw:+.2f} deg from the start); the tag looks {np.linalg.norm(shift) * 1000:.1f} mm "
+              f"from where it was (not used)", flush=True)
+        if abs(dyaw) > RECHECK_MAX_DEG:
+            raise Stopped(f"the drone turned {dyaw:+.1f} deg (limit {RECHECK_MAX_DEG:.0f}). "
+                          "Holding: left gripping the drone, right holding the battery")
+        m = m2
+        print("   planning place, press and hover again (holding)...", flush=True)
+        rest = await hold_while(plan_rest, a, place_pl, kin, m, hover, pick, left, l7,
+                                runner.q.copy())
+        p.update(rest)
+        print("=== Place (re-planned) ===")
+        pl.report(m, p["place"])
 
         # ------------------------------------------------ 2. place (place_battery.py)
         place = p["place"]
@@ -235,8 +461,32 @@ async def run(a, pick_pl, place_pl, kin, b, m, hover):
         press.save_log(result)
         press = None
 
-        # ------------------------------------------------ 4. table hover (press_battery.py)
-        robot.set_spring_caps(None)  # full torque for the move and the hold
+        # ------------------------------------------------ 4a. left hand lets go (left_hold.py release)
+        robot.set_spring_caps(None)  # full torque for the moves and the hold
+        r_hold = np.append(path.at(0.0), CLOSED).astype(np.float32)
+
+        async def direct_left(q7, grip):
+            if stop.is_set():
+                raise Stopped("Ctrl+C")
+            if robot.limp or robot.fault:
+                raise Stopped(f"robot stopped tracking: {robot.limp or robot.fault}")
+            left_tracking(np.asarray(direct[0][:7], float))
+            direct[0] = np.append(q7, grip).astype(np.float32)
+            await robot.motion_control(left=direct[0], right=r_hold)
+            await asyncio.sleep(1 / RATE)
+
+        print("-> Open left gripper", flush=True)
+        q_l = left8[:7].astype(float)
+        for i in range(1, int(CLOSE_S * RATE) + 1):
+            await direct_left(q_l, CLOSED + (OPEN - CLOSED) * i / (CLOSE_S * RATE))
+        print("-> Left hand backs out", flush=True)
+        for q in np.vstack([left["up"], left["back"]]):
+            await direct_left(q, OPEN)
+        for _ in range(int(0.5 * RATE)):
+            await direct_left(direct[0][:7], OPEN)
+        left8 = direct[0].copy()
+
+        # ------------------------------------------------ 4b. table hover (press_battery.py)
         print("-> Table hover", flush=True)
         lg = np.float32(left8[7])
         traj = p["hover"]
@@ -298,6 +548,15 @@ def main():
     g.add_argument("--speed", type=float, default=24.0, help="peak joint speed, deg/s (default 24)")
     g.add_argument("--descend", type=float, default=0.04, help="descent speed, m/s (default 0.04)")
     g.add_argument("--mass", type=float, default=0.0, help="battery mass, kg (0-1)")
+    g = ap.add_argument_group("left hand (left_hold.py)")
+    g.add_argument("--from-bay", type=float, default=0.03,
+                   help="left grip this far past the bay's end, toward the tip, m (default 0.03)")
+    g.add_argument("--below-tag", type=float, default=0.03,
+                   help="left finger ends this far below tag 2's height, m (default 0.03)")
+    g.add_argument("--left-speed", type=float, default=30.0,
+                   help="left arm peak joint speed, deg/s (default 30: 2x left_hold.py)")
+    g.add_argument("--left-in-speed", type=float, default=0.04,
+                   help="left hand's straight moves, m/s (default 0.04: 2x left_hold.py)")
     g = ap.add_argument_group("place (place_battery.py)")
     g.add_argument("--place-speed", type=float, default=12.0, help="peak joint speed, deg/s (default 12)")
     g.add_argument("--edge-offset", type=float, default=0.0104)
@@ -329,6 +588,9 @@ def main():
             and 0 <= a.release_drop <= 0.02 and -20 <= a.rotation <= 20
             and 0 <= a.grip_shift <= 0.03):
         ap.error("a place option is out of range")
+    if not (0.02 <= a.from_bay <= 0.08 and 0.0 <= a.below_tag <= 0.06
+            and 1 <= a.left_speed <= 40 and 0.005 <= a.left_in_speed <= 0.06):
+        ap.error("a left-hand option is out of range")
     if not (5 <= a.max_force <= pr.HARD_MAX_N and 0.002 <= a.max_press <= 0.03):
         ap.error(f"--max-force 5-{pr.HARD_MAX_N:.0f}, --max-press 0.002-0.03")
 
@@ -351,10 +613,17 @@ def main():
     except pb.PlanError as e:
         sys.exit(f"Could not locate the drone: {e}")
     cv2.imwrite(str(HERE / "aruco_out" / "drone_seen.jpg"), m.pop("image"))
+    print("Measuring the drone for the left hand (left_hold.py)...", flush=True)
+    try:
+        ml = lh.measure_drone()
+        site = lh.grip_site(ml, a.from_bay, a.below_tag)
+    except lh.PlanError as e:
+        sys.exit(f"Could not measure the drone for the left hand: {e}")
 
     print("Loading the planners and the table hover...", flush=True)
     pick_pl = pb.Planner(wrist3_margin_deg=15)
     place_pl = pl.Planner()
+    left_pl = lh.Planner()
     from almond_axol.kinematics.arm_ik import ArmKinematics
     kin = ArmKinematics()
     hover = pr.table_hover()
@@ -363,13 +632,14 @@ def main():
         left, right = hover
         print("Plan-only: planning from the table hover (axol_table.py defaults).", flush=True)
         try:
-            p = plan_all(a, pick_pl, place_pl, kin, b, m, hover, left, right)
+            p = plan_all(a, pick_pl, place_pl, left_pl, kin, b, m, ml, site, hover, left, right)
         except pb.PlanError as e:
             sys.exit(f"No safe plan: {e}")
-        report(b, m, p)
+        report(b, m, p, ml, site, a)
+        lh.plan_picture(left_pl, ml, p["left"], HERE / "aruco_out" / "left_hold_plan.jpg")
         print("All plans pass. Nothing moved.")
         return
-    asyncio.run(run(a, pick_pl, place_pl, kin, b, m, hover))
+    asyncio.run(run(a, pick_pl, place_pl, left_pl, kin, b, m, ml, site, hover))
 
 
 if __name__ == "__main__":

@@ -15,10 +15,11 @@ Start with both arms holding at the table hover (axol_table.py --execute).
    toward the robot's left). The bay's end is where place_battery.py stops
    the battery's leading edge (--edge-offset, 1.04 cm right of the tag). The
    grip centre is --from-bay (3 cm) past it along s, toward the drone's tip,
-   centred across the drone's body as the point cloud sees it there. Height:
+   on tag 2's line (the drone's centreline, where the battery slides). Height:
    the finger ends go --below-tag (3 cm) below tag 2's height, measured as
    place_battery.py does (stereo depth on the tag; its printed size if no
-   depth). The body's width there must fit the open gripper.
+   depth). The drone is taken as 7.5 cm wide there (DRONE_WIDTH); it is not
+   measured (the arms sticking out spoil any measurement).
 2. Plan: fingers close across the drone's width. The hand comes in from the
    side: its wrist leans toward the robot's left, away from the bay and the
    camera's view (45 deg first, then 35-60; about the closing axis), and several
@@ -60,7 +61,7 @@ RATE = 100.0
 OPEN, CLOSED, CLOSE_S = 1.0, 0.0, 1.5
 EMPTY_GRIP = 0.03          # gripper reading below this after closing: nothing held
 TRACK_TOL_DEG = 5.0
-MAX_OPENING = 0.10         # fingers fully open
+DRONE_WIDTH = 0.075        # the drone's body where the left hand grips (fixed, not measured)
 EDGE_OFFSET = 0.0104       # place_battery: the battery's leading edge stops this far right of tag 2
 SHORT_EDGE = 0.125         # place_battery: the drone's short edge, right of tag 2
 TILTS_DEG = (45, 35, 55, 30, 60)   # from the side, toward the robot's left; 45 first
@@ -90,6 +91,8 @@ def measure_drone(frames=30, need=5):
     """Tag 2 (centre, height, axis) plus the cloud and table plane around it."""
     p = cv2.aruco.DetectorParameters()
     p.minMarkerPerimeterRate = 0.015
+    p.perspectiveRemovePixelPerCell = 8          # the tag is ~35 px: read each cell finer
+    p.perspectiveRemoveIgnoredMarginPerCell = 0.2
     p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), p)
     cam = Camera(OVERHEAD, "overhead", "HD1200", stereo=True)
@@ -164,32 +167,27 @@ def table_z(m, xy):
 
 
 def grip_site(m, from_bay, below_tag):
-    """Grip centre on the drone, its top, width and the table under it. The
-    finger ends go below_tag under tag 2's height."""
+    """Grip centre on the drone (on tag 2's line), its top and the table under
+    it. The finger ends go below_tag under tag 2's height. The width is not
+    measured: the drone's arms stick out there."""
     tag, s, w = m["tag"][:2], m["s"], m["w"]
     pts = m["cloud"]
     h = pts @ m["n"] + m["d"]
     rel = pts[:, :2] - tag
     a, b = rel @ s, rel @ w
-    body = (h > 0.02) & (h < 0.15) & (np.abs(b) < 0.10)
+    body = (h > 0.02) & (h < 0.15) & (np.abs(b) < DRONE_WIDTH / 2 + 0.01)
     s_g = -EDGE_OFFSET + from_bay
-    sl = body & (np.abs(a - s_g) < 0.005)  # a 1 cm slice: the front arms start 1.5 cm nearer the tag
-    if sl.sum() < 50:
-        raise PlanError(f"only {sl.sum()} points on the drone {from_bay * 100:.1f} cm past the bay")
-    lo, hi = np.percentile(b[sl], [5, 95])
-    xy = tag + s * s_g + w * (lo + hi) / 2
+    xy = tag + s * s_g
     tz = table_z(m, xy)
-    top = tz + float(np.percentile(h[sl], 95))
+    sl = body & (np.abs(a - s_g) < 0.005)
+    # The drone's top there (only for keeping the hand clear on the way over); tag 2 if no points.
+    top = max(m["z"], tz + float(np.percentile(h[sl], 95))) if sl.sum() >= 30 else m["z"]
     prof = []
     for s0 in np.arange(-0.03, 0.085, 0.01):
         k = body & (a >= s0) & (a < s0 + 0.01)
-        if k.sum() >= 30:
-            l2, h2 = np.percentile(b[k], [5, 95])
-            prof.append((s0, h2 - l2, float(np.percentile(h[k], 95))))
-        else:
-            prof.append((s0, None, None))
+        prof.append((s0, float(np.percentile(h[k], 95)) if k.sum() >= 30 else None))
     finger_z = m["z"] - below_tag
-    return dict(xy=xy, top=top, width=float(hi - lo), table=tz, s_g=s_g, finger_z=finger_z,
+    return dict(xy=xy, top=top, width=DRONE_WIDTH, table=tz, s_g=s_g, finger_z=finger_z,
                 grip_z=finger_z + pb.FINGER_BELOW_TIP, profile=prof)
 
 
@@ -412,11 +410,11 @@ def report(m, site, plan, n_reach, n_tried, a):
     print(f"Drone: tag 2 at forward {t[0]:.3f} left {t[1]:+.3f} up {m['z']:.3f} m ({m['z_how']}), axis "
           f"{math.degrees(m['yaw']):+.1f} deg; tag seen in {m['seen']} of {m['frames']} frames")
     print(f"  grip {a.from_bay * 100:.1f} cm past the bay's end ({site['s_g'] * 100:+.1f} cm along the drone "
-          f"from the tag): body {site['width'] * 100:.1f} cm wide, top {(site['top'] - site['table']) * 100:.1f} cm "
+          f"from the tag): drone taken as {site['width'] * 100:.1f} cm wide, top {(site['top'] - site['table']) * 100:.1f} cm "
           f"above the table")
-    print("  drone body along its axis (cm from the tag; + = away from the bay):")
-    print("    " + "  ".join(f"{s0 * 100:+.0f}:{'-' if wd is None else f'{wd * 100:.1f}w/{ht * 100:.1f}h'}"
-                             for s0, wd, ht in site["profile"]))
+    print("  drone height along its axis (cm from the tag; + = away from the bay):")
+    print("    " + "  ".join(f"{s0 * 100:+.0f}:{'-' if ht is None else f'{ht * 100:.1f}h'}"
+                             for s0, ht in site["profile"]))
     if plan:
         print(f"  hand leans {plan['tilt']} deg toward the robot's left; arm {plan['left_y'] * 100:.0f} cm "
               f"left of the tag (elbow..wrist mean); camera view of tag 2 and the bay clear by "
@@ -530,9 +528,6 @@ async def run(a, planner):
         try:
             before = await hold_while(measure_drone)
             site = grip_site(before, a.from_bay, a.below_tag)
-            if site["width"] >= MAX_OPENING:
-                raise PlanError(f"the drone is {site['width'] * 100:.1f} cm wide there, wider than "
-                                f"the open gripper ({MAX_OPENING * 100:.0f} cm)")
             print("Planning (holding)...", flush=True)
             plan, n_reach, n_tried = await hold_while(planner.plan, before, site, start7,
                                                       right8[:7].astype(float), a)
@@ -652,10 +647,6 @@ def main():
             site = grip_site(m, a.from_bay, a.below_tag)
         except PlanError as e:
             sys.exit(f"Could not measure the drone: {e}")
-        if site["width"] >= MAX_OPENING:
-            report(m, site, None, 0, 0, a)
-            sys.exit(f"The drone is {site['width'] * 100:.1f} cm wide there, wider than the open "
-                     f"gripper ({MAX_OPENING * 100:.0f} cm).")
         left, right = pb.hover_pose()
         print("Plan-only: planning from the table hover (axol_table.py defaults).", flush=True)
         t0 = time.monotonic()
