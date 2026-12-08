@@ -172,9 +172,38 @@ def plan_rest(a, place_pl, kin, m, hover, pick, left, left_start, right_from):
         path = _step("press", pr.DownPath, kin, lq, press_start,
                      pr.MAX_APPROACH + a.max_press + pr.RUN_PAST,
                      pr.MIN_APPROACH + a.max_press + pr.RUN_PAST)
-        _step("left release", release_check, kin, left, left_start, path.at(0.0))
-    traj = _step("move to the table hover", pr.hover_path, kin, left_start, path.at(0.0), hover)
-    return dict(place=place, path=path, hover=traj)
+        # The RIGHT arm goes out first (the left keeps gripping the drone).
+        traj = _step("right arm to the table hover", pr.hover_path, kin, lq, path.at(0.0),
+                     (lq, hover[1]))
+    r_end = traj[-1][7:]
+    _step("left release", release_check, kin, left, left_start, r_end)
+    traj_l = _step("left arm to the table hover", left_to_hover, kin, left_start, hover[0], r_end)
+    return dict(place=place, path=path, hover=traj, hover_l=traj_l)
+
+
+def left_to_hover(kin, l7, hl, right7):
+    """The left arm from its start to its table hover (joint move, right arm
+    holding at its hover). Usually nothing to do: the left starts at the hover."""
+    l7, hl = np.asarray(l7, float), np.asarray(hl, float)
+    dmax = np.degrees(np.abs(hl - l7)).max()
+    if dmax < 0.5:
+        return np.zeros((0, 14))
+    n = max(2, math.ceil(1.5 * dmax / pr.HOVER_SPEED_DEG * RATE))
+    t = np.linspace(0, 1, n)
+    t = t * t * (3 - 2 * t)
+    L = l7 + t[:, None] * (hl - l7)
+    il, ir = kin.indices("left"), kin.indices("right")
+    kin.set_gripper(OPEN, CLOSED)
+    q = np.zeros(14)
+    q[il], q[ir] = l7, right7
+    floor = np.minimum(kin.clearances(q), 0) - 2e-3
+    for k, ql in enumerate(L):
+        if k % 3 and k != n - 1:
+            continue
+        q[il] = ql
+        if np.any(kin.clearances(q) < floor):
+            raise pb.PlanError("the left arm's way to the hover comes too close to the right arm or the body")
+    return np.hstack([L, np.tile(np.asarray(right7, float), (n, 1))])
 
 
 def together_check(kin, pick, left, left7, right7, every=8, pad=0.01):
@@ -318,9 +347,10 @@ def report(b, m, p, ml=None, site=None, a=None):
     print("  left hand grips the drone " + ("WHILE the right picks the battery" if p["together"]
           else f"AFTER the pick ({p['apart']})"))
     print(f"  press: down {pr.SPEED * 1000:.0f} mm/s, force ramp {pr.RAMP_N_S:.0f} N/s")
-    print(f"  then the left hand opens and backs out ({len(p['left']['up']) / RATE:.1f} + "
-          f"{len(p['left']['back']) / RATE:.0f} s), then {len(p['hover']) / RATE:.0f} s to the "
-          f"table hover\n", flush=True)
+    print(f"  then the RIGHT arm goes to the table hover ({len(p['hover']) / RATE:.0f} s), then the "
+          f"left hand opens and backs out ({len(p['left']['up']) / RATE:.1f} + "
+          f"{len(p['left']['back']) / RATE:.0f} s) and goes to its hover "
+          f"({len(p['hover_l']) / RATE:.0f} s)\n", flush=True)
 
 
 # ---------------------------------------------------------------- robot
@@ -536,10 +566,27 @@ async def run(a, pick_pl, place_pl, left_pl, kin, b, m, ml, site, hover):
         press.save_log(result)
         press = None
 
-        # ------------------------------------------------ 4a. left hand lets go (left_hold.py release)
+        # ------------------------------------------------ 4a. RIGHT arm to the table hover (left keeps gripping)
         robot.set_spring_caps(None)  # full torque for the moves and the hold
-        r_hold = np.append(path.at(0.0), CLOSED).astype(np.float32)
+        print("-> Right arm to the table hover", flush=True)
+        lg = np.float32(left8[7])
+        traj = p["hover"]
+        for k, row in enumerate(traj):
+            if stop.is_set():
+                raise Stopped("Ctrl+C")
+            if robot.limp or robot.fault:
+                raise Stopped(f"robot stopped tracking: {robot.limp or robot.fault}")
+            await robot.motion_control(left=np.append(row[:7], lg).astype(np.float32),
+                                       right=np.append(row[7:], CLOSED).astype(np.float32))
+            await asyncio.sleep(1 / RATE)
+            if k % 5 == 0:
+                ml, mr = robot.left.positions, robot.right.positions
+                lag = np.degrees(np.abs(np.r_[ml[:7], mr[:7]] - row)).max()
+                if not np.isfinite(lag) or lag > pr.HOVER_TRACK_DEG:
+                    raise Stopped(f"a joint lagged {lag:.0f} deg on the way to the hover")
+        r_hold = np.append(traj[-1][7:], CLOSED).astype(np.float32)
 
+        # ------------------------------------------------ 4b. left hand lets go (left_hold.py release)
         async def direct_left(q7, grip):
             if stop.is_set():
                 raise Stopped("Ctrl+C")
@@ -557,28 +604,14 @@ async def run(a, pick_pl, place_pl, left_pl, kin, b, m, ml, site, hover):
         print("-> Left hand backs out", flush=True)
         for q in np.vstack([left["up"], left["back"]]):
             await direct_left(q, OPEN)
+
+        # ------------------------------------------------ 4c. left arm to its table hover
+        if len(p["hover_l"]):
+            print("-> Left arm to the table hover", flush=True)
+        for row in p["hover_l"]:
+            await direct_left(row[:7], OPEN)
         for _ in range(int(0.5 * RATE)):
             await direct_left(direct[0][:7], OPEN)
-        left8 = direct[0].copy()
-
-        # ------------------------------------------------ 4b. table hover (press_battery.py)
-        print("-> Table hover", flush=True)
-        lg = np.float32(left8[7])
-        traj = p["hover"]
-        for k, row in enumerate(traj):
-            if stop.is_set():
-                raise Stopped("Ctrl+C")
-            if robot.limp or robot.fault:
-                raise Stopped(f"robot stopped tracking: {robot.limp or robot.fault}")
-            await robot.motion_control(left=np.append(row[:7], lg).astype(np.float32),
-                                       right=np.append(row[7:], CLOSED).astype(np.float32))
-            await asyncio.sleep(1 / RATE)
-            if k % 5 == 0:
-                ml, mr = robot.left.positions, robot.right.positions
-                lag = np.degrees(np.abs(np.r_[ml[:7], mr[:7]] - row)).max()
-                if not np.isfinite(lag) or lag > pr.HOVER_TRACK_DEG:
-                    raise Stopped(f"a joint lagged {lag:.0f} deg on the way to the hover")
-        direct = [np.append(traj[-1][:7], lg).astype(np.float32), CLOSED]
         done = True
         print("DONE: battery placed and pressed, arms at the table hover.", flush=True)
     except FAIL as e:
