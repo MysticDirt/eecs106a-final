@@ -1,0 +1,38 @@
+{
+ "camera_serial": 59358031,
+ "camera_frame": "overhead ZED X Mini LEFT lens, optical (x right, y down, z forward), metres; the frame find_aruco.py stereo positions are in",
+ "robot_frame": "almond_axol ArmKinematics frame (torso root of axol_ox_cart.urdf): x forward, y left, z up, metres",
+ "R": [
+  [
+   0.007086342152691919,
+   -0.5074888901559583,
+   0.8616291604415257
+  ],
+  [
+   -0.9999025240093041,
+   -0.01396218033914527,
+   0.0
+  ],
+  [
+   0.012030221723550918,
+   -0.8615451722854993,
+   -0.507538362960704
+  ]
+ ],
+ "t": [
+  0.07510050442606322,
+  0.025,
+  0.9711337248949594
+ ],
+ "method": {
+  "position": "tape: camera centred on the robot top; bottom-back edge 2 in above the top and 3/8 in behind the front edge (top z 0.9211, front edge x 0.052 from the s1 mesh); camera body/lens offsets from the URDF head_1 mesh",
+  "tilt_roll": "stereo fit of the table plane: 30.5 deg down, -0.8 deg roll (tape gave 20 deg but with +-1/8 in readings that is 10-31 deg, and it would put the tags 8 cm too high)",
+  "yaw": "assumed 0 (camera faces straight ahead)"
+ },
+ "checks": {
+  "lens_above_table_stereo_m": 0.687,
+  "lens_above_table_from_0.64_1.24_m": 0.711,
+  "note": "2.4 cm disagreement: the table top may be 0.576 m below the shoulder pivots rather than 0.60"
+ },
+ "time": "2026-12-03T23:06:28"
+}

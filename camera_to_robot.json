@@ -1,0 +1,46 @@
+{
+ "camera_serial": 59358031,
+ "camera_frame": "overhead ZED X Mini LEFT lens, optical (x right, y down, z forward), metres; the frame find_aruco.py stereo positions are in",
+ "robot_frame": "almond_axol ArmKinematics frame (torso root of axol_ox_cart.urdf): x forward, y left, z up, metres",
+ "R": [
+  [
+   -0.0,
+   -0.6946583704589973,
+   0.7193398003386512
+  ],
+  [
+   -1.0,
+   -0.0,
+   0.0
+  ],
+  [
+   -0.0,
+   -0.7193398003386512,
+   -0.6946583704589973
+  ]
+ ],
+ "t": [
+  0.09761168254609912,
+  0.025,
+  0.9679468025991134
+ ],
+ "right_lens_t": [
+  0.09761168254609912,
+  -0.025,
+  0.9679468025991134
+ ],
+ "method": {
+  "mount": "lower end on the torso top (z 0.9211), midline, 27 mm behind the front face (x 0.052); rises 10 cm at 44 deg; camera top-back edge at its upper end",
+  "tilt": "camera back face on the mount plate: 44 deg down, roll 0, yaw 0 (assumed, not measured)",
+  "lens": "ZED SDK zedxm URDF: lens 16 mm above the screw hole, 5 mm behind it, +-25 mm; body faces from zedxm.stl. Factory baseline 49.91 mm",
+  "script": "mount_calib.py"
+ },
+ "floor": {
+  "torso_top_above_floor_m": 1.3679999999999999,
+  "robot_origin_above_floor_m": 0.44689999999999985,
+  "shoulders_above_floor_m": 1.3068999999999997,
+  "left_lens_above_floor_m": 1.4148468025991132,
+  "note": "floor height = robot z + robot_origin_above_floor_m"
+ },
+ "time": "2026-12-06T22:11:00"
+}
